@@ -24,13 +24,30 @@ import {
   Trophy,
   Sparkles,
   Search,
+  Filter,
   ChevronLeft,
   ChevronRight,
   History,
   Settings2,
+  Percent,
   Check,
 } from 'lucide-react'
 import { roundId, roundMatches } from '@/lib/round-id'
+
+/**
+ * Triple Chance tab of the Live Game page. Top to bottom: RTP Configuration
+ * and Bonus Multiplier (This Round / Next Round) side by side; the round
+ * banner (the round in progress, or the latest result when there is none);
+ * the Recent Draw Stream (last 10 draws); and the draw ledger with search,
+ * Won/Lost/No Bets filter, paging, and a per-player breakdown when a round
+ * with bets is clicked.
+ *
+ * Layout restored on 2026-12-06 to the design from before commit 267375c
+ * (2026-11-09), which had replaced it while moving this tab into its own file.
+ * The same design is used by the Lucky Card, Spin2Win and Lucky 16 tabs. The
+ * data side was not changed: one bundled read (getTripleChanceLiveAction)
+ * every 3 s through useLiveSync, plus a local round clock (tcSecondsInto).
+ */
 
 interface PlayerBet {
   username: string
@@ -72,6 +89,46 @@ function CoinsSuffix() {
   return <span className="text-[9px] font-normal text-muted-foreground/60 ml-0.5">Coins</span>
 }
 
+/** "Just now" under 5 s, then "Xs ago", "Xm ago", "Xh ago". */
+function relativeTimeLabel(diffSecs: number): string {
+  if (diffSecs >= 3600) return `${Math.floor(diffSecs / 3600)}h ago`
+  if (diffSecs >= 60) return `${Math.floor(diffSecs / 60)}m ago`
+  if (diffSecs >= 5) return `${diffSecs}s ago`
+  return 'Just now'
+}
+
+/** Red, green and black digit boxes with their labels, used by the round banner. */
+function DigitBoxes({ red, green, black }: { red: number | null; green: number | null; black: number | null }) {
+  return (
+    <div className="flex items-center space-x-3 sm:space-x-4">
+      <div className="flex flex-col items-center">
+        <span className="text-[10px] font-extrabold uppercase text-muted-foreground mb-1">Red (1st)</span>
+        <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-red-600/20 border-2 border-red-500 text-red-400 flex items-center justify-center text-xl sm:text-3xl font-black font-mono shadow-md">
+          {red}
+        </div>
+      </div>
+
+      <span className="text-muted-foreground/40 font-black text-2xl mt-4">+</span>
+
+      <div className="flex flex-col items-center">
+        <span className="text-[10px] font-extrabold uppercase text-muted-foreground mb-1">Green (2nd)</span>
+        <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-emerald-600/20 border-2 border-emerald-500 text-emerald-400 flex items-center justify-center text-xl sm:text-3xl font-black font-mono shadow-md">
+          {green}
+        </div>
+      </div>
+
+      <span className="text-muted-foreground/40 font-black text-2xl mt-4">+</span>
+
+      <div className="flex flex-col items-center">
+        <span className="text-[10px] font-extrabold uppercase text-muted-foreground mb-1">Black (3rd)</span>
+        <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-neutral-800 border-2 border-neutral-600 text-foreground flex items-center justify-center text-xl sm:text-3xl font-black font-mono shadow-md">
+          {black}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export function TripleChanceLive() {
   const [latestDraws, setLatestDraws] = useState<GameDraw[]>([])
   const [activeRound, setActiveRound] = useState<ActiveRound | null>(null)
@@ -82,19 +139,32 @@ export function TripleChanceLive() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [activeRoundFetchedAt, setActiveRoundFetchedAt] = useState<number>(0)
 
-  // RTP Configuration & Bonus Multiplier
-  const [rtpValue, setRtpValue] = useState(96.5)
+  // RTP Configuration & Bonus Multiplier.
+  // rtpServer: game_config.rtp_percentage as last read from the server.
+  // rtpDraft: the value the admin has dragged the slider to but not saved
+  // yet; null = follow the server. Kept apart so the 3 s reload only updates
+  // rtpServer and never moves the slider mid-drag -- before 2026-12-06 the
+  // reload overwrote the slider, and Apply could then save the old value.
+  // Same pattern as the Lucky Card tab.
+  const [rtpServer, setRtpServer] = useState(96.5)
+  const [rtpDraft, setRtpDraft] = useState<number | null>(null)
+  const rtpValue = rtpDraft ?? rtpServer
   const [isSavingRtp, setIsSavingRtp] = useState(false)
-  const [rtpSuccess, setRtpSuccess] = useState<string | null>(null)
+  // The line shown under each control after a save: green on success, red
+  // with the server's reason on failure (before 2026-12-06 a failed RTP or
+  // Next Round save showed nothing). Same as the "This Round" message below.
+  const [rtpMessage, setRtpMessage] = useState<string | null>(null)
+  const [rtpIsError, setRtpIsError] = useState(false)
   const [bonusMultiplier, setBonusMultiplier] = useState(1)
   const [isSavingBonusMultiplier, setIsSavingBonusMultiplier] = useState(false)
-  const [bonusMultiplierSuccess, setBonusMultiplierSuccess] = useState<string | null>(null)
+  const [bonusMultiplierMessage, setBonusMultiplierMessage] = useState<string | null>(null)
+  const [bonusMultiplierIsError, setBonusMultiplierIsError] = useState(false)
 
   // The round's current second, counted locally every second from the last
   // server read (getTripleChanceLiveAction's active_round.seconds_into plus
-  // the time since it arrived) -- same clock as the "Cycle Phase" line below.
-  // Drives the RTP / next-bonus lock countdown and the "This Round" boost
-  // lock. Replaced the separate 2 s getActiveRoundTimingAction poll on
+  // the time since it arrived) -- same clock as the round banner's "Xs until
+  // draw". Drives the RTP / next-bonus lock countdown and the "This Round"
+  // boost lock. Replaced the separate 2 s getActiveRoundTimingAction poll on
   // 2026-11-15 (dashboard server-call optimisation step 3).
   const roundSecondsInto = tcSecondsInto(activeRound?.seconds_into, activeRoundFetchedAt, nowTime)
   const displayCountdown = roundSecondsInto === null ? null : Math.max(0, Math.min(90, 90 - roundSecondsInto))
@@ -142,8 +212,9 @@ export function TripleChanceLive() {
         setCurrentRoundBonus(res.current_round_bonus_multiplier)
         setCurrentRoundDrawn(res.current_round_drawn)
       }
+      // Updates the server value only; an unsaved drag (rtpDraft) stays put.
       if (res.rtp) {
-        setRtpValue(res.rtp)
+        setRtpServer(res.rtp)
       }
       if (res.bonus_multiplier) {
         setBonusMultiplier(res.bonus_multiplier)
@@ -167,27 +238,40 @@ export function TripleChanceLive() {
   const handleApplyRtp = async (targetVal?: number) => {
     const valToApply = targetVal !== undefined ? targetVal : rtpValue
     setIsSavingRtp(true)
-    setRtpSuccess(null)
+    setRtpMessage(null)
     const res = await updateRtpAction(valToApply)
     setIsSavingRtp(false)
     if (res.success) {
-      setRtpValue(valToApply)
-      setRtpSuccess(`RTP updated to ${valToApply}%`)
+      // Saved: show it at once and let the slider follow the server again.
+      setRtpServer(valToApply)
+      setRtpDraft(null)
+      setRtpIsError(false)
+      setRtpMessage(`RTP updated to ${valToApply}%`)
       loadDraws()
-      setTimeout(() => setRtpSuccess(null), 2500)
+      setTimeout(() => setRtpMessage(null), 2500)
+    } else {
+      // Not saved: the slider keeps the unsaved value so Apply can be retried.
+      setRtpIsError(true)
+      setRtpMessage(res.error ?? 'Could not update RTP.')
+      setTimeout(() => setRtpMessage(null), 3500)
     }
   }
 
   const handleApplyBonusMultiplier = async (mult: 1 | 2 | 3 | 4) => {
     setIsSavingBonusMultiplier(true)
-    setBonusMultiplierSuccess(null)
+    setBonusMultiplierMessage(null)
     const res = await updateBonusMultiplierAction(mult)
     setIsSavingBonusMultiplier(false)
     if (res.success) {
       setBonusMultiplier(mult)
-      setBonusMultiplierSuccess(`Bonus set to ${mult === 1 ? 'N (no bonus)' : mult + 'X'} — applies to the next round`)
+      setBonusMultiplierIsError(false)
+      setBonusMultiplierMessage(`Bonus set to ${mult === 1 ? 'N (no bonus)' : mult + 'X'} — applies to the next round`)
       loadDraws()
-      setTimeout(() => setBonusMultiplierSuccess(null), 2500)
+      setTimeout(() => setBonusMultiplierMessage(null), 2500)
+    } else {
+      setBonusMultiplierIsError(true)
+      setBonusMultiplierMessage(res.error ?? 'Could not update the bonus.')
+      setTimeout(() => setBonusMultiplierMessage(null), 3500)
     }
   }
 
@@ -227,6 +311,10 @@ export function TripleChanceLive() {
   const totalPages = Math.max(1, Math.ceil(filteredDraws.length / itemsPerPage))
   const paginatedDraws = filteredDraws.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage)
 
+  // The header badge shows the boost that is live on the round in progress
+  // when there is one, otherwise the bonus queued for the next round.
+  const thisRoundBoosted = currentRoundBonus !== null && currentRoundBonus !== 1
+
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between gap-2">
@@ -247,7 +335,9 @@ export function TripleChanceLive() {
 
       <ErrorBanner error={loadError} />
 
-      {/* RTP Configuration & Bonus Multiplier */}
+      {/* RTP Configuration & Bonus Multiplier. Both are pinned onto each
+          round when it is created (get_current_round / tick_rounds), so the
+          locks below are a courtesy and a change is safe at any second. */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <Card className="bg-card border-border/80 shadow-md rounded-2xl p-3.5 sm:p-4 space-y-3">
           <div className="flex items-center justify-between border-b border-border/60 pb-2.5">
@@ -276,10 +366,14 @@ export function TripleChanceLive() {
             </div>
           ) : (
             <div className="space-y-2.5">
-              {rtpSuccess && (
-                <div className="p-1.5 text-[11px] font-bold rounded-lg bg-success-bg text-success-text border border-emerald-500/20 flex items-center space-x-1.5">
-                  <Check className="h-3.5 w-3.5 text-success-text shrink-0" />
-                  <span>{rtpSuccess}</span>
+              {rtpMessage && (
+                <div className={`p-1.5 text-[11px] font-bold rounded-lg border flex items-center space-x-1.5 ${
+                  rtpIsError
+                    ? 'bg-danger-bg text-danger-text border-red-500/20'
+                    : 'bg-success-bg text-success-text border-emerald-500/20'
+                }`}>
+                  {!rtpIsError && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  <span>{rtpMessage}</span>
                 </div>
               )}
 
@@ -295,9 +389,9 @@ export function TripleChanceLive() {
                   value={[rtpValue]}
                   onValueChange={(val) => {
                     if (typeof val === 'number') {
-                      setRtpValue(val)
+                      setRtpDraft(val)
                     } else if (Array.isArray(val) && typeof val[0] === 'number') {
-                      setRtpValue(val[0])
+                      setRtpDraft(val[0])
                     }
                   }}
                   max={TC_RTP_MAX}
@@ -313,481 +407,474 @@ export function TripleChanceLive() {
                 </div>
               </div>
 
+              {/* Quick buttons: one click saves that value at once. Disabled
+                  while a save is running so one click can never send twice. */}
               <div className="flex items-center gap-1.5 overflow-x-auto table-scroll pb-1">
-                {TC_RTP_PRESETS.map((p) => {
-                  const isCurrent = Math.abs(rtpValue - p) < 0.01
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      disabled={roundConfigLocked}
-                      onClick={() => {
-                        setRtpValue(p)
-                        handleApplyRtp(p)
-                      }}
-                      className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
-                        isCurrent
-                          ? 'bg-amber-500 text-slate-950 shadow-xs shadow-amber-500/30 font-black'
-                          : 'bg-secondary/60 hover:bg-secondary text-muted-foreground hover:text-foreground border border-border/50'
-                      }`}
-                    >
-                      {p}%
-                    </button>
-                  )
-                })}
+                {TC_RTP_PRESETS.map((val) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => handleApplyRtp(val)}
+                    disabled={isSavingRtp || roundConfigLocked}
+                    className={`shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-mono font-black transition-all cursor-pointer border disabled:opacity-50 disabled:cursor-not-allowed ${
+                      Math.abs(rtpValue - val) < 0.01
+                        ? 'bg-primary text-primary-foreground border-primary shadow-xs'
+                        : 'bg-secondary/40 text-muted-foreground border-border/60 hover:text-foreground hover:bg-secondary'
+                    }`}
+                  >
+                    {val}%
+                  </button>
+                ))}
               </div>
 
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-[10px] text-muted-foreground font-mono">
-                  House edge: <strong className="text-foreground">{(100 - rtpValue).toFixed(1)}%</strong>
-                </span>
-                <Button
-                  onClick={() => handleApplyRtp()}
-                  disabled={isSavingRtp || roundConfigLocked}
-                  size="sm"
-                  className="h-7 px-3 text-xs font-bold rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground cursor-pointer disabled:opacity-50"
-                >
-                  {isSavingRtp ? (
-                    <>
-                      <Loader2 className="h-3 w-3 animate-spin mr-1.5" />
-                      Saving...
-                    </>
-                  ) : (
-                    'Apply Target RTP'
-                  )}
-                </Button>
+              {/* Return / house-edge split of 100%. */}
+              <div className="space-y-1">
+                <div className="flex justify-between text-[9px] font-mono font-bold">
+                  <span className="text-emerald-400">Return {rtpValue}%</span>
+                  <span className="text-amber-400">Edge {(100 - rtpValue).toFixed(1)}%</span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-amber-500/20 overflow-hidden flex">
+                  <div
+                    className="h-full bg-emerald-500 transition-all duration-300 rounded-l-full"
+                    style={{ width: `${rtpValue}%` }}
+                  />
+                  <div
+                    className="h-full bg-amber-500 transition-all duration-300 rounded-r-full"
+                    style={{ width: `${(100 - rtpValue).toFixed(1)}%` }}
+                  />
+                </div>
               </div>
+
+              <Button
+                onClick={() => handleApplyRtp()}
+                disabled={isSavingRtp || roundConfigLocked}
+                className="w-full h-8 font-extrabold text-xs cursor-pointer bg-primary text-primary-foreground hover:bg-primary/95 rounded-xl shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isSavingRtp ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
+                {isSavingRtp ? 'Saving Configuration...' : roundConfigLocked ? 'Locked Until Next Round' : 'Apply Configuration'}
+              </Button>
             </div>
           )}
         </Card>
 
-        {/* Bonus Multiplier Configuration */}
         <Card className="bg-card border-border/80 shadow-md rounded-2xl p-3.5 sm:p-4 space-y-3">
           <div className="flex items-center justify-between border-b border-border/60 pb-2.5">
             <div className="flex items-center space-x-2">
-              <div className="p-1.5 rounded-lg bg-amber-500/10 text-amber-500 border border-amber-500/20">
-                <Sparkles className="h-4 w-4" />
+              <div className="p-1.5 rounded-lg bg-primary/10 text-primary border border-primary/20">
+                <Percent className="h-4 w-4" />
               </div>
               <div>
                 <h3 className="text-sm font-black text-foreground leading-tight">Bonus Multiplier</h3>
-                <p className="text-[10px] text-muted-foreground font-medium">
-                  {currentRoundBonus !== null && currentRoundBonus > 1 ? (
-                    <>Current: <strong className="text-amber-400 font-bold">{currentRoundBonus}X Active</strong> · Next: <strong className="text-foreground">{bonusMultiplier === 1 ? 'N' : `${bonusMultiplier}X`}</strong></>
-                  ) : (
-                    <>Next round multiplier ({bonusMultiplier === 1 ? 'N — normal payouts' : `${bonusMultiplier}X boost`})</>
-                  )}
+                <p className="text-[10px] text-muted-foreground">
+                  {thisRoundBoosted ? 'Live now — this round is boosted.' : 'Promotional payout boost.'}
                 </p>
               </div>
             </div>
-            <span className={`font-mono font-black text-lg px-2 py-0.5 rounded-lg border ${
-              bonusMultiplier === 1
-                ? 'text-muted-foreground bg-secondary/50 border-border/60'
-                : 'text-amber-400 bg-amber-500/10 border-amber-500/20'
-            }`}>
-              {bonusMultiplier === 1 ? 'N' : `${bonusMultiplier}X`}
+            <span className="font-mono font-black text-amber-500 text-lg bg-amber-500/10 px-2 py-0.5 rounded-lg border border-amber-500/20">
+              {thisRoundBoosted
+                ? `${currentRoundBonus}X`
+                : (bonusMultiplier === 1 ? 'N' : `${bonusMultiplier}X`)}
             </span>
           </div>
 
           {isLoading ? (
-            <div className="space-y-2 p-2 animate-pulse">
-              <div className="h-4 bg-secondary/80 rounded w-full" />
-              <div className="h-6 bg-secondary/60 rounded w-full" />
+            <div className="space-y-3 p-2 animate-pulse">
+              <div className="h-8 bg-secondary/60 rounded w-full" />
+              <div className="h-8 bg-secondary/60 rounded w-full" />
             </div>
           ) : (
-            <div className="space-y-2.5">
-              {bonusMultiplierSuccess && (
-                <div className="p-1.5 text-[11px] font-bold rounded-lg bg-success-bg text-success-text border border-emerald-500/20 flex items-center space-x-1.5">
-                  <Check className="h-3.5 w-3.5 text-success-text shrink-0" />
-                  <span>{bonusMultiplierSuccess}</span>
-                </div>
-              )}
+            <div className="space-y-3">
+              {/* This Round: boosts the round already in progress
+                  (applyBonusToCurrentRoundAction). Locked from second 75 or
+                  once drawn; the database refuses after the draw anyway. */}
+              <div className="space-y-1.5">
+                <span className="text-[9px] font-bold uppercase tracking-wider text-muted-foreground block">
+                  This Round
+                </span>
 
-              {currentRoundBonusMessage && (
-                <div className={`p-1.5 text-[11px] font-bold rounded-lg flex items-center space-x-1.5 border ${
-                  currentRoundBonusIsError
-                    ? 'bg-red-500/10 text-red-400 border-red-500/20'
-                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                }`}>
-                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                  <span>{currentRoundBonusMessage}</span>
-                </div>
-              )}
-
-              {roundConfigLocked && (
-                <div className="p-1.5 text-[11px] font-bold rounded-lg bg-amber-500/10 text-amber-500 border border-amber-500/20 flex items-center space-x-1.5">
-                  <Clock className="h-3.5 w-3.5 shrink-0" />
-                  <span>Locked — betting closes in {displayCountdown}s. Unlocks automatically when the next round starts.</span>
-                </div>
-              )}
-
-              <div className="p-2.5 rounded-xl bg-amber-500/5 border border-amber-500/20 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center space-x-1.5">
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-                    <span className="text-[10px] font-black uppercase tracking-wider text-amber-400">Boost This Round (Live Now)</span>
+                {currentRoundBonusMessage && (
+                  <div className={`p-2 text-xs font-bold rounded-lg border flex items-center space-x-1.5 ${
+                    currentRoundBonusIsError
+                      ? 'bg-danger-bg text-danger-text border-red-500/20'
+                      : 'bg-success-bg text-success-text border-emerald-500/20'
+                  }`}>
+                    {!currentRoundBonusIsError && <Check className="h-3.5 w-3.5 shrink-0" />}
+                    <span>{currentRoundBonusMessage}</span>
                   </div>
-                  <span className="text-[10px] font-mono text-muted-foreground">
-                    {currentRoundBonus !== null ? (
-                      currentRoundBonus === 1 ? 'currently N (1X)' : `currently ${currentRoundBonus}X`
-                    ) : 'reading...'}
+                )}
+
+                {currentRoundLocked && !currentRoundBonusMessage && (
+                  <div className="p-2 text-xs font-bold rounded-lg bg-amber-500/10 text-amber-500 border border-amber-500/20 flex items-center space-x-1.5">
+                    <Clock className="h-3.5 w-3.5 shrink-0" />
+                    <span>{currentRoundDrawn ? 'This round has already been drawn.' : 'Locked — draw is close. Try again next round.'}</span>
+                  </div>
+                )}
+
+                <div role="group" aria-label="Bonus for this round" className="flex items-center bg-secondary/40 border border-border/60 rounded-xl p-0.5 text-[10px] font-bold">
+                  {([1, 2, 3, 4] as const).map((mult) => (
+                    <button
+                      key={mult}
+                      type="button"
+                      aria-pressed={currentRoundBonus === mult}
+                      onClick={() => handleApplyBonusToCurrentRound(mult)}
+                      disabled={isSavingCurrentRoundBonus || currentRoundLocked}
+                      className={`flex-1 px-2.5 py-1.5 rounded-lg transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        currentRoundBonus === mult
+                          ? 'bg-primary text-primary-foreground font-black shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      {mult === 1 ? 'N' : `${mult}X`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Next Round: queued in game_config (updateBonusMultiplierAction)
+                  and reset to N once a new round takes it. */}
+              <div className="space-y-1.5">
+                <span className="text-[9px] font-bold uppercase tracking-wider text-muted-foreground block">
+                  Next Round
+                </span>
+
+                {bonusMultiplierMessage && (
+                  <div className={`p-2 text-xs font-bold rounded-lg border flex items-center space-x-1.5 ${
+                    bonusMultiplierIsError
+                      ? 'bg-danger-bg text-danger-text border-red-500/20'
+                      : 'bg-success-bg text-success-text border-emerald-500/20'
+                  }`}>
+                    {!bonusMultiplierIsError && <Check className="h-3.5 w-3.5 shrink-0" />}
+                    <span>{bonusMultiplierMessage}</span>
+                  </div>
+                )}
+
+                {roundConfigLocked && (
+                  <div className="p-2 text-xs font-bold rounded-lg bg-amber-500/10 text-amber-500 border border-amber-500/20 flex items-center space-x-1.5">
+                    <Clock className="h-3.5 w-3.5 shrink-0" />
+                    <span>Locked — betting closes in {displayCountdown}s. Unlocks automatically when the next round starts.</span>
+                  </div>
+                )}
+
+                <div role="group" aria-label="Bonus for the next round" className="flex items-center bg-secondary/40 border border-border/60 rounded-xl p-0.5 text-[10px] font-bold">
+                  {([1, 2, 3, 4] as const).map((mult) => (
+                    <button
+                      key={mult}
+                      type="button"
+                      aria-pressed={bonusMultiplier === mult}
+                      onClick={() => handleApplyBonusMultiplier(mult)}
+                      disabled={isSavingBonusMultiplier || roundConfigLocked}
+                      className={`flex-1 px-2.5 py-1.5 rounded-lg transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        bonusMultiplier === mult
+                          ? 'bg-primary text-primary-foreground font-black shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      {mult === 1 ? 'N' : `${mult}X`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </Card>
+      </div>
+
+      {/* Round banner: the round in progress (gold), or, when there is no
+          round, the latest result (purple). get_current_round() reveals the
+          digits only once betting has closed, so nothing leaks early. */}
+      {(() => {
+        if (activeRound) {
+          const hasDigits = activeRound.has_digits
+          const secondsUntilDraw = Math.max(0, activeRound.draw_at_second - (roundSecondsInto ?? activeRound.seconds_into))
+          return (
+            <div className="p-4 sm:p-6 rounded-2xl bg-gradient-to-r from-amber-950/20 via-card to-background border border-amber-500/40 space-y-4 shadow-lg">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="px-3 py-1 text-[10px] font-black uppercase tracking-wider rounded-md bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center space-x-1.5 animate-pulse">
+                    <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                    <span>
+                      {hasDigits
+                        ? `⚡ God Mode Outcome Revealed (Round ${roundId('TC', activeRound.round_number)})`
+                        : `⚡ Waiting for Winning Number (Round ${roundId('TC', activeRound.round_number)})`}
+                    </span>
+                  </span>
+                  {/* rounds.phase is 'betting', 'drawing' or 'settled'
+                      (rounds_phase_check). */}
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[9px] font-bold rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    {activeRound.phase === 'settled' ? 'Settled' : activeRound.phase === 'drawing' ? 'Drawing...' : 'Betting Phase (Live)'}
                   </span>
                 </div>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {([1, 2, 3, 4] as const).map((mult) => {
-                    const isLiveOnCurrent = currentRoundBonus === mult
-                    const isSaving = isSavingCurrentRoundBonus
-                    return (
-                      <button
-                        key={mult}
-                        type="button"
-                        disabled={currentRoundLocked || isSaving}
-                        onClick={() => handleApplyBonusToCurrentRound(mult)}
-                        className={`py-1.5 px-2 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer flex flex-col items-center justify-center border disabled:opacity-40 disabled:cursor-not-allowed ${
-                          isLiveOnCurrent
-                            ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-sm shadow-amber-500/30 font-black'
-                            : 'bg-card hover:bg-secondary text-foreground border-border/70 hover:border-amber-500/40'
-                        }`}
-                      >
-                        <span className="text-[11px] leading-tight">{mult === 1 ? 'N' : `${mult}X`}</span>
-                        <span className="text-[8px] opacity-75 font-normal">{mult === 1 ? '1X' : `${mult}X win`}</span>
-                      </button>
-                    )
-                  })}
+
+                <div className="flex items-center space-x-1.5 text-xs font-mono font-bold text-amber-400 bg-amber-500/10 px-3 py-1.5 rounded-xl border border-amber-500/20 shrink-0">
+                  <Clock className="h-4 w-4" />
+                  <span>{hasDigits ? 'Winning number selected' : `${secondsUntilDraw}s until draw`}</span>
                 </div>
-                <p className="text-[9px] text-muted-foreground leading-tight">
-                  {currentRoundLocked ? (
-                    currentRoundDrawn ? (
-                      <span className="text-muted-foreground">Round has been drawn. Wait for next round.</span>
-                    ) : (
-                      <span className="text-amber-500/90 font-medium">Locked for draw (second 75+). Cannot boost this round anymore.</span>
-                    )
-                  ) : (
-                    <>Applies <strong className="text-amber-400">immediately</strong> to the round running right now. Safe to use until second 75.</>
-                  )}
-                </p>
               </div>
 
-              <div className="space-y-1 pt-0.5">
-                <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Queue for Next Round</span>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {([1, 2, 3, 4] as const).map((mult) => {
-                    const isSelected = bonusMultiplier === mult
-                    const isSaving = isSavingBonusMultiplier
-                    return (
-                      <button
-                        key={mult}
-                        type="button"
-                        disabled={roundConfigLocked || isSaving}
-                        onClick={() => handleApplyBonusMultiplier(mult)}
-                        className={`py-1 px-2 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer flex flex-col items-center justify-center border disabled:opacity-40 disabled:cursor-not-allowed ${
-                          isSelected
-                            ? 'bg-secondary text-foreground border-amber-500/50 shadow-xs font-black'
-                            : 'bg-secondary/40 hover:bg-secondary text-muted-foreground hover:text-foreground border-border/50'
-                        }`}
-                      >
-                        <span className="text-[11px] leading-tight">{mult === 1 ? 'N' : `${mult}X`}</span>
-                        <span className="text-[8px] opacity-75 font-normal">{mult === 1 ? 'normal' : `${mult}X`}</span>
-                      </button>
-                    )
-                  })}
-                </div>
-                <p className="text-[9px] text-muted-foreground leading-tight">
-                  Queued in game config. Automatically resets to N after the round opens.
-                </p>
-              </div>
-            </div>
-          )}
-        </Card>
-      </div>
-
-      {/* Live Round Telemetry & Recent Streams Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        {/* Active Live Round Card */}
-        <Card className="lg:col-span-1 bg-card border-border shadow-md rounded-2xl p-4 sm:p-5 flex flex-col justify-between relative overflow-hidden">
-          <div className="absolute top-0 right-0 w-32 h-32 bg-primary/5 rounded-full blur-2xl pointer-events-none" />
-
-          <div>
-            <div className="flex items-center justify-between border-b border-border/80 pb-3">
-              <div className="flex items-center space-x-2">
-                <span className="relative flex h-2.5 w-2.5">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
-                </span>
-                <span className="text-xs font-extrabold uppercase tracking-wider text-muted-foreground">Active Round</span>
-              </div>
-              <span className="font-mono text-xs font-black text-primary px-2 py-0.5 rounded-full bg-primary/10 border border-primary/20">
-                {activeRound ? roundId('TC', activeRound.round_number) : 'TC-SYNCING'}
-              </span>
-            </div>
-
-            <div className="py-5 text-center space-y-3">
-              <div className="text-[11px] font-bold text-muted-foreground uppercase tracking-widest">Live Multi-Wheel Draw</div>
-              <div className="flex items-center justify-center space-x-3">
-                <div className="flex flex-col items-center">
-                  <div className="w-14 h-16 sm:w-16 sm:h-20 rounded-2xl bg-secondary/80 border-2 border-red-500/40 flex items-center justify-center shadow-inner">
-                    <span className="font-mono text-3xl sm:text-4xl font-black text-red-400">
-                      {activeRound?.red !== null && activeRound?.red !== undefined ? activeRound.red : '-'}
-                    </span>
+              {hasDigits ? (
+                <div className="flex items-center justify-between flex-wrap gap-3 pt-1">
+                  <DigitBoxes red={activeRound.red} green={activeRound.green} black={activeRound.black} />
+                  <div className="flex flex-col items-start sm:items-end">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-muted-foreground">3-Digit Pre-Result</span>
+                    <div className="text-3xl sm:text-5xl font-black font-mono tracking-widest text-amber-400 bg-amber-500/10 px-4 py-1.5 rounded-2xl border border-amber-500/30 mt-1">
+                      {`${activeRound.red}${activeRound.green}${activeRound.black}`}
+                    </div>
                   </div>
-                  <span className="text-[9px] font-bold text-red-400/80 mt-1 uppercase">Wheel 1</span>
-                </div>
-
-                <span className="text-xl font-bold text-muted-foreground/30">•</span>
-
-                <div className="flex flex-col items-center">
-                  <div className="w-14 h-16 sm:w-16 sm:h-20 rounded-2xl bg-secondary/80 border-2 border-emerald-500/40 flex items-center justify-center shadow-inner">
-                    <span className="font-mono text-3xl sm:text-4xl font-black text-emerald-400">
-                      {activeRound?.green !== null && activeRound?.green !== undefined ? activeRound.green : '-'}
-                    </span>
-                  </div>
-                  <span className="text-[9px] font-bold text-emerald-400/80 mt-1 uppercase">Wheel 2</span>
-                </div>
-
-                <span className="text-xl font-bold text-muted-foreground/30">•</span>
-
-                <div className="flex flex-col items-center">
-                  <div className="w-14 h-16 sm:w-16 sm:h-20 rounded-2xl bg-secondary/80 border-2 border-border flex items-center justify-center shadow-inner">
-                    <span className="font-mono text-3xl sm:text-4xl font-black text-foreground">
-                      {activeRound?.black !== null && activeRound?.black !== undefined ? activeRound.black : '-'}
-                    </span>
-                  </div>
-                  <span className="text-[9px] font-bold text-muted-foreground mt-1 uppercase">Wheel 3</span>
-                </div>
-              </div>
-
-              {activeRound?.has_digits ? (
-                <div className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-xs font-bold">
-                  <span>Result Confirmed:</span>
-                  <span className="font-mono text-sm tracking-wider font-extrabold">{activeRound.red}{activeRound.green}{activeRound.black}</span>
                 </div>
               ) : (
-                <div className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full bg-secondary text-muted-foreground border border-border text-xs font-semibold">
-                  <Clock className="h-3 w-3 animate-spin" />
-                  <span>Awaiting Draw Execution...</span>
+                <div className="flex items-center gap-3 py-3 px-4 rounded-2xl bg-amber-500/5 border border-amber-500/20 w-full flex-wrap">
+                  <Loader2 className="h-5 w-5 text-amber-400 animate-spin shrink-0" />
+                  <span className="text-sm font-bold text-foreground">
+                    Waiting for the winning number to be selected...
+                  </span>
                 </div>
               )}
             </div>
-          </div>
+          )
+        }
 
-          <div className="pt-3 border-t border-border/80 flex items-center justify-between text-xs">
-            <span className="text-muted-foreground font-semibold">Cycle Phase:</span>
-            {(() => {
-              const currentSecondsInto = roundSecondsInto ?? 0
-              const remainingSecs = Math.max(0, 90 - currentSecondsInto)
-              const isLocked = currentSecondsInto >= 90
+        const latest = latestDraws.length > 0 ? latestDraws[0] : null
+        if (!latest) return null
+        const drawTime = latest.created_at ? new Date(latest.created_at).getTime() : 0
+        const diffSecs = Math.max(0, Math.floor((nowTime - drawTime) / 1000))
 
-              return (
-                <span className={`font-mono font-bold px-2 py-0.5 rounded-md ${
-                  isLocked ? 'text-amber-400 bg-amber-500/10' : 'text-emerald-400 bg-emerald-500/10'
-                }`}>
-                  {isLocked ? (
-                    'DRAW / SETTLING'
-                  ) : (
-                    <>BETTING ({remainingSecs}s)</>
-                  )}
+        return (
+          <div className="p-4 sm:p-6 rounded-2xl bg-gradient-to-r from-purple-950/30 via-card to-background border border-purple-500/30 space-y-4 shadow-inner">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <span className="px-3 py-1 text-[10px] font-black uppercase tracking-wider rounded-md bg-amber-500/20 text-amber-400 border border-amber-500/30 animate-pulse flex items-center space-x-1.5">
+                <Trophy className="h-3.5 w-3.5 text-amber-400" />
+                <span>🏆 Latest Winning Result (Just Completed)</span>
+              </span>
+              <div className="flex items-center space-x-1.5 text-xs font-mono font-bold text-amber-400 bg-amber-500/10 px-3 py-1.5 rounded-xl border border-amber-500/20">
+                <Clock className="h-4 w-4" />
+                <span>{relativeTimeLabel(diffSecs)}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between flex-wrap gap-3 pt-1">
+              <DigitBoxes red={latest.red} green={latest.green} black={latest.black} />
+              <div className="flex flex-col items-start sm:items-end">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-muted-foreground">3-Digit Result</span>
+                <div className="text-3xl sm:text-5xl font-black font-mono tracking-widest text-primary bg-primary/10 px-4 py-1.5 rounded-2xl border border-primary/30 mt-1">
+                  {latest.result}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3 pt-3 border-t border-purple-500/20 text-xs sm:text-sm">
+              <div>
+                <span className="text-muted-foreground font-semibold block text-[10px]">Round ID:</span>
+                <span className="font-extrabold font-mono text-foreground">{roundId('TC', latest.round_number)}</span>
+              </div>
+              <div>
+                <span className="text-muted-foreground font-semibold block text-[10px]">Wagered:</span>
+                <span className="font-extrabold font-mono text-foreground">{formatCurrency(latest.total_stake)}<CoinsSuffix /></span>
+              </div>
+              <div>
+                <span className="text-muted-foreground font-semibold block text-[10px]">Net Payout:</span>
+                <span className={`font-extrabold font-mono ${latest.total_payout > 0 ? 'text-emerald-400' : 'text-muted-foreground'}`}>
+                  {latest.total_payout > 0 ? <>+{formatCurrency(latest.total_payout)}</> : '0'}<CoinsSuffix />
                 </span>
-              )
-            })()}
+              </div>
+            </div>
           </div>
-        </Card>
+        )
+      })()}
 
-        {/* Recent Draw Stream Carousel */}
-        <div className="lg:col-span-2 space-y-3">
+      {/* Recent Draw Stream: the 10 newest draws as compact chips. */}
+      {latestDraws.length > 0 && (
+        <div className="space-y-2">
           <div className="flex items-center justify-between">
-            <div className="flex items-center space-x-2">
-              <History className="h-4 w-4 text-primary" />
-              <h3 className="text-sm font-extrabold text-foreground">Recent Draw Stream</h3>
-            </div>
-            <span className="text-[10px] text-muted-foreground font-semibold font-mono">Last 20 Settled Rounds</span>
+            <span className="text-xs font-black uppercase tracking-wider text-muted-foreground flex items-center space-x-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-primary" />
+              <span>Recent Draw Stream (Last 10 Rounds)</span>
+            </span>
+            <span className="text-[10px] text-muted-foreground font-mono">Live Feed</span>
           </div>
-
-          {isLoading ? (
-            <div className="h-32 flex items-center justify-center bg-card rounded-2xl border border-border">
-              <Loader2 className="h-6 w-6 animate-spin text-primary" />
-            </div>
-          ) : (
-            <div className="flex space-x-3 overflow-x-auto pb-2 table-scroll">
-              {latestDraws.slice(0, 10).map((draw) => (
+          <div className="flex items-center gap-2 overflow-x-auto pb-2 table-scroll">
+            {latestDraws.slice(0, 10).map(draw => {
+              const drawTime = draw.created_at ? new Date(draw.created_at).getTime() : nowTime
+              const diffSecs = Math.max(0, Math.floor((nowTime - drawTime) / 1000))
+              return (
                 <div
                   key={draw.round_id}
-                  className="shrink-0 w-28 sm:w-32 bg-card border border-border/80 hover:border-primary/40 transition-colors p-3 rounded-2xl flex flex-col justify-between space-y-2 shadow-xs"
+                  className="px-3 py-2 rounded-xl bg-card border border-border/80 shrink-0 flex items-center space-x-2.5 text-xs font-mono shadow-xs hover:border-primary/40 transition-colors"
                 >
-                  <div className="flex items-center justify-between text-[10px] font-mono text-muted-foreground">
-                    <span className="truncate">{roundId('TC', draw.round_number)}</span>
-                    <span className={`px-1 rounded text-[8px] font-black ${
-                      draw.outcome === 'WON'
-                        ? 'text-emerald-400 bg-emerald-500/10'
-                        : draw.outcome === 'LOST'
-                        ? 'text-red-400 bg-red-500/10'
-                        : 'text-muted-foreground bg-secondary'
-                    }`}>
-                      {draw.outcome}
-                    </span>
+                  <span className="text-[10px] text-muted-foreground font-semibold">{relativeTimeLabel(diffSecs)}</span>
+                  <div className="flex items-center space-x-1 font-bold">
+                    <span className="text-red-400">{draw.red}</span>
+                    <span className="text-muted-foreground/50 text-[10px]">•</span>
+                    <span className="text-emerald-400">{draw.green}</span>
+                    <span className="text-muted-foreground/50 text-[10px]">•</span>
+                    <span className="text-foreground">{draw.black}</span>
                   </div>
-
-                  <div className="flex items-center justify-center space-x-1.5 py-1">
-                    <span className="w-6 h-8 rounded-lg bg-red-500/10 border border-red-500/20 text-red-400 flex items-center justify-center font-mono font-black text-sm">
-                      {draw.red}
-                    </span>
-                    <span className="w-6 h-8 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 flex items-center justify-center font-mono font-black text-sm">
-                      {draw.green}
-                    </span>
-                    <span className="w-6 h-8 rounded-lg bg-secondary border border-border text-foreground flex items-center justify-center font-mono font-black text-sm">
-                      {draw.black}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between text-[10px] pt-1 border-t border-border/40 font-mono">
-                    <span className="text-muted-foreground truncate">{draw.player_count} players</span>
-                    <span className="font-extrabold text-foreground truncate">{formatCurrency(draw.total_stake)}<CoinsSuffix /></span>
-                  </div>
+                  <span className="font-extrabold text-primary bg-primary/10 px-2 py-0.5 rounded-lg text-xs border border-primary/20">
+                    {draw.result}
+                  </span>
                 </div>
-              ))}
-            </div>
-          )}
+              )
+            })}
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Global Historical Draw Ledger (Desktop Table View) */}
-      <div className="bg-card border border-border/80 rounded-2xl p-4 sm:p-5 shadow-xs space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border/60 pb-3">
+      {/* Draw ledger: the last 20 draws, searchable and filterable. Clicking
+          a round with bets shows each player's stake and payout. */}
+      <div className="bg-card rounded-2xl border border-border overflow-hidden shadow-xs space-y-4 p-4 sm:p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-border/60 pb-3">
           <div className="flex items-center space-x-2">
-            <Trophy className="h-4 w-4 text-primary" />
-            <h3 className="text-sm font-extrabold text-foreground">Round Draw Ledger</h3>
+            <History className="h-4 w-4 text-primary" />
+            <h3 className="text-sm font-extrabold tracking-tight text-foreground">Complete Game Draw Ledger</h3>
+            <span className="text-[10px] text-muted-foreground font-semibold bg-secondary px-2 py-0.5 rounded-full">
+              {filteredDraws.length} Records
+            </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search className="h-3.5 w-3.5 absolute left-2.5 top-2.5 text-muted-foreground" />
+          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+            <div className="relative flex-1 sm:w-48">
+              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
               <input
                 type="text"
-                placeholder="Search result or player..."
+                placeholder="Search outcome or player..."
+                aria-label="Search the draw ledger"
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value)
                   setCurrentPage(1)
                 }}
-                className="pl-8 pr-3 py-1.5 text-xs rounded-xl bg-secondary/80 border border-border text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-1 focus:ring-primary w-44"
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-secondary/50 border border-border rounded-xl focus:outline-none focus:border-primary font-medium"
               />
             </div>
 
-            <div className="flex items-center bg-secondary/80 rounded-xl p-0.5 border border-border text-xs">
-              {(['ALL', 'WON', 'LOST', 'NO BETS'] as const).map((filter) => (
+            <div className="flex items-center space-x-1 bg-secondary/50 p-1 rounded-xl border border-border">
+              <Filter className="h-3 w-3 text-muted-foreground ml-1" />
+              {(['ALL', 'WON', 'LOST', 'NO BETS'] as const).map(option => (
                 <button
-                  key={filter}
-                  onClick={() => {
-                    setStatusFilter(filter)
-                    setCurrentPage(1)
-                  }}
-                  className={`px-2.5 py-1 rounded-lg font-bold text-[10px] transition-all cursor-pointer ${
-                    statusFilter === filter
-                      ? 'bg-primary text-primary-foreground shadow-xs'
+                  key={option}
+                  type="button"
+                  onClick={() => { setStatusFilter(option); setCurrentPage(1) }}
+                  className={`px-2 py-0.5 text-[10px] font-bold rounded-lg transition-all ${
+                    statusFilter === option
+                      ? option === 'WON' ? 'bg-emerald-500 text-white'
+                        : option === 'LOST' ? 'bg-amber-500 text-white'
+                        : option === 'NO BETS' ? 'bg-secondary text-foreground border border-border'
+                        : 'bg-primary text-primary-foreground'
                       : 'text-muted-foreground hover:text-foreground'
                   }`}
                 >
-                  {filter}
+                  {option === 'ALL' ? 'All' : option === 'WON' ? 'Won' : option === 'LOST' ? 'Lost' : 'No Bets'}
                 </button>
               ))}
             </div>
           </div>
         </div>
 
-        {/* Table representation for Desktop */}
-        <div className="overflow-x-auto table-scroll hidden md:block">
-          <table className="w-full text-left text-xs border-collapse">
+        {/* Desktop table */}
+        <div className="hidden sm:block overflow-x-auto">
+          <table className="w-full text-left text-xs font-mono">
             <thead>
-              <tr className="border-b border-border text-muted-foreground font-semibold">
-                <th className="py-2.5 px-3">Round Number</th>
-                <th className="py-2.5 px-3">Winning Digits</th>
-                <th className="py-2.5 px-3">Result</th>
-                <th className="py-2.5 px-3">Total Stake</th>
-                <th className="py-2.5 px-3">Total Payout</th>
-                <th className="py-2.5 px-3">Players</th>
-                <th className="py-2.5 px-3">Outcome</th>
-                <th className="py-2.5 px-3 text-right">Time</th>
+              <tr className="border-b border-border/60 text-muted-foreground text-[10px] uppercase font-bold tracking-wider">
+                <th className="py-2.5 px-3">Timestamp</th>
+                <th className="py-2.5 px-3">Round ID</th>
+                <th className="py-2.5 px-3">Bonus</th>
+                <th className="py-2.5 px-3">Digits (R • G • B)</th>
+                <th className="py-2.5 px-3">Wagered</th>
+                <th className="py-2.5 px-3 text-right">Net Payout</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border/40">
-              {paginatedDraws.length > 0 ? (
-                paginatedDraws.map((draw) => {
+              {isLoading ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-muted-foreground text-xs font-sans">
+                    <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2 text-primary" />
+                    Loading game draws...
+                  </td>
+                </tr>
+              ) : paginatedDraws.length > 0 ? (
+                paginatedDraws.flatMap(draw => {
+                  const formattedTime = draw.created_at ? new Date(draw.created_at).toLocaleString('en-IN', {
+                    timeZone: 'Asia/Kolkata',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                    day: '2-digit',
+                    month: 'short',
+                  }) : '—'
                   const isExpanded = expandedDrawId === draw.round_id
                   const hasMultiple = draw.player_bets && draw.player_bets.length > 0
 
-                  return (
+                  return [
                     <tr
                       key={draw.round_id}
                       onClick={() => hasMultiple && setExpandedDrawId(isExpanded ? null : draw.round_id)}
-                      className={`hover:bg-secondary/30 transition-colors ${hasMultiple ? 'cursor-pointer' : ''}`}
+                      className={`hover:bg-secondary/40 transition-colors ${hasMultiple ? 'cursor-pointer' : ''} ${isExpanded ? 'bg-secondary/30' : ''}`}
                     >
-                      <td className="py-2.5 px-3 font-mono font-bold text-foreground">
-                        <div className="flex items-center space-x-1.5">
+                      <td className="py-2.5 px-3 text-muted-foreground text-[11px] font-sans">{formattedTime}</td>
+                      <td className="py-2.5 px-3 font-bold text-foreground font-sans">
+                        <span className="flex items-center space-x-1.5">
                           <span>{roundId('TC', draw.round_number)}</span>
                           {hasMultiple && (
-                            <span className="text-[10px] text-primary bg-primary/10 px-1 rounded font-mono">
-                              {isExpanded ? '▲' : '▼'}
+                            <span className="text-[10px] text-primary bg-primary/10 px-1.5 py-0.5 rounded font-mono shrink-0">
+                              {isExpanded ? '▲ Hide' : '▼ Details'}
                             </span>
                           )}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="flex items-center space-x-1.5 font-mono font-bold">
-                          <span className={`px-1.5 py-0.2 rounded text-[9px] font-black shrink-0 ${
-                            draw.bonus_multiplier === 1
-                              ? 'text-muted-foreground bg-secondary/40 border border-border/60'
-                              : 'text-amber-400 bg-amber-500/10 border border-amber-500/20'
-                          }`}>
-                            {draw.bonus_multiplier === 1 ? 'N' : `${draw.bonus_multiplier}X`}
-                          </span>
-                          <span className="text-red-400">{draw.red}</span>
-                          <span className="text-muted-foreground/40">•</span>
-                          <span className="text-emerald-400">{draw.green}</span>
-                          <span className="text-muted-foreground/40">•</span>
-                          <span className="text-foreground">{draw.black}</span>
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <span className="font-mono font-extrabold bg-primary/10 px-2 py-0.5 rounded text-xs border border-primary/20">
-                          <span className="text-red-400">{draw.red}</span>
-                          <span className="text-emerald-400">{draw.green}</span>
-                          <span className="text-foreground">{draw.black}</span>
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 font-mono text-muted-foreground">
-                        {formatCurrency(draw.total_stake)}<CoinsSuffix />
-                      </td>
-                      <td className="py-2.5 px-3 font-mono">
-                        <span className={`font-bold ${draw.total_payout > 0 ? 'text-emerald-400' : 'text-muted-foreground'}`}>
-                          {draw.total_payout > 0 ? `+${formatCurrency(draw.total_payout)}` : '0'}<CoinsSuffix />
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-muted-foreground">
-                        {draw.player_count > 0 ? (
-                          <span className="font-semibold text-foreground">{draw.player_count}</span>
-                        ) : (
-                          '0'
-                        )}
-                      </td>
                       <td className="py-2.5 px-3">
-                        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-extrabold tracking-wide ${
-                          draw.outcome === 'WON'
-                            ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                            : draw.outcome === 'LOST'
-                            ? 'bg-red-500/10 text-red-400 border border-red-500/20'
-                            : 'bg-secondary text-muted-foreground border border-border'
+                        {/* This round's own pinned bonus multiplier (Issue #100). */}
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-black ${
+                          draw.bonus_multiplier === 1
+                            ? 'text-muted-foreground bg-secondary/40 border border-border/60'
+                            : 'text-amber-400 bg-amber-500/10 border border-amber-500/20'
                         }`}>
-                          {draw.outcome}
+                          {draw.bonus_multiplier === 1 ? 'N' : `${draw.bonus_multiplier}X`}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono text-muted-foreground text-[11px]">
-                        {new Date(draw.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                      <td className="py-2.5 px-3">
+                        <div className="flex items-center space-x-1.5 font-bold text-xs">
+                          <span className="text-red-400 bg-red-500/10 px-1.5 py-0.5 rounded border border-red-500/20">{draw.red}</span>
+                          <span className="text-muted-foreground/40">•</span>
+                          <span className="text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20">{draw.green}</span>
+                          <span className="text-muted-foreground/40">•</span>
+                          <span className="text-foreground bg-secondary px-1.5 py-0.5 rounded border border-border">{draw.black}</span>
+                        </div>
                       </td>
-                    </tr>
-                  )
+                      <td className="py-2.5 px-3 text-foreground font-semibold">{formatCurrency(draw.total_stake)}<CoinsSuffix /></td>
+                      <td className={`py-2.5 px-3 text-right font-extrabold ${draw.total_payout > 0 ? 'text-emerald-400' : 'text-muted-foreground'}`}>
+                        {draw.total_payout > 0 ? <>+{formatCurrency(draw.total_payout)}</> : '0'}<CoinsSuffix />
+                      </td>
+                    </tr>,
+                    isExpanded && hasMultiple && (
+                      <tr key={`${draw.round_id}-expanded`} className="bg-secondary/20 border-b border-border/40">
+                        <td colSpan={6} className="p-3">
+                          <div className="bg-background/90 rounded-xl p-3 border border-border/60 space-y-2">
+                            <div className="text-[11px] font-bold text-primary flex items-center justify-between border-b border-border/40 pb-1.5">
+                              <span>Participating Player Breakdown ({draw.player_bets.length} Players)</span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs font-sans">
+                              {draw.player_bets.map((pb, idx) => (
+                                <div key={idx} className="flex items-center justify-between bg-secondary/40 px-2.5 py-1.5 rounded-lg border border-border/30">
+                                  <span className="font-bold text-foreground">@{pb.username}</span>
+                                  <div className="flex items-center space-x-2 text-[11px] font-mono">
+                                    <span className="text-muted-foreground">Bet: {formatCurrency(pb.total_stake)}<CoinsSuffix /></span>
+                                    <span className={pb.total_payout > 0 ? 'text-emerald-400 font-extrabold' : 'text-muted-foreground'}>
+                                      {pb.total_payout > 0 ? <>+{formatCurrency(pb.total_payout)}</> : '0'}<CoinsSuffix />
+                                    </span>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    ),
+                  ]
                 })
               ) : (
                 <tr>
-                  <td colSpan={8} className="text-center py-6 text-muted-foreground">
-                    No matching draws found in ledger.
+                  <td colSpan={6} className="py-8 text-center text-muted-foreground text-xs font-sans">
+                    No game draws match your filter criteria.
                   </td>
                 </tr>
               )}
@@ -795,10 +882,15 @@ export function TripleChanceLive() {
           </table>
         </div>
 
-        {/* Mobile Feed Layout */}
-        <div className="md:hidden space-y-2.5">
-          {paginatedDraws.length > 0 ? (
-            paginatedDraws.map((draw) => {
+        {/* Phone list (< 640px) */}
+        <div className="block sm:hidden space-y-2.5">
+          {isLoading ? (
+            <div className="p-6 text-center text-muted-foreground text-xs">
+              <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2 text-primary" />
+              Loading game draws...
+            </div>
+          ) : paginatedDraws.length > 0 ? (
+            paginatedDraws.map(draw => {
               const isExpanded = expandedDrawId === draw.round_id
               const hasMultiple = draw.player_bets && draw.player_bets.length > 0
 
@@ -812,7 +904,7 @@ export function TripleChanceLive() {
                     <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
                       <span className="font-bold text-foreground text-[10px] font-mono break-all">{roundId('TC', draw.round_number)}</span>
                       {hasMultiple && (
-                        <span className="text-[10px] text-primary bg-primary/10 px-1.5 py-0.2 rounded font-mono shrink-0">
+                        <span className="text-[10px] text-primary bg-primary/10 px-1.5 py-0.5 rounded font-mono shrink-0">
                           {isExpanded ? '▲ Hide' : '▼ Details'}
                         </span>
                       )}
@@ -826,7 +918,8 @@ export function TripleChanceLive() {
 
                   <div className="flex items-center justify-between text-[11px]">
                     <div className="flex items-center space-x-1.5 font-mono font-bold">
-                      <span className={`px-1.5 py-0.2 rounded text-[9px] font-black shrink-0 ${
+                      {/* This round's own pinned bonus multiplier (Issue #100). */}
+                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-black shrink-0 ${
                         draw.bonus_multiplier === 1
                           ? 'text-muted-foreground bg-secondary/40 border border-border/60'
                           : 'text-amber-400 bg-amber-500/10 border border-amber-500/20'
@@ -844,7 +937,7 @@ export function TripleChanceLive() {
                     </span>
                   </div>
 
-                  {isExpanded && draw.player_bets && draw.player_bets.length > 0 && (
+                  {isExpanded && hasMultiple && (
                     <div className="pt-2 border-t border-border/40 space-y-1.5">
                       <div className="text-[10px] font-bold text-primary">Participating Players ({draw.player_bets.length})</div>
                       {draw.player_bets.map((pb, idx) => (
@@ -878,6 +971,8 @@ export function TripleChanceLive() {
             </span>
             <div className="flex items-center space-x-1">
               <button
+                type="button"
+                aria-label="Previous page"
                 onClick={() => setCurrentPage(prev => Math.max(1, prev - 1))}
                 disabled={currentPage === 1}
                 className="p-1.5 rounded-lg bg-secondary border border-border text-foreground hover:bg-secondary/80 disabled:opacity-40 cursor-pointer"
@@ -885,6 +980,8 @@ export function TripleChanceLive() {
                 <ChevronLeft className="h-4 w-4" />
               </button>
               <button
+                type="button"
+                aria-label="Next page"
                 onClick={() => setCurrentPage(prev => Math.min(totalPages, prev + 1))}
                 disabled={currentPage === totalPages}
                 className="p-1.5 rounded-lg bg-secondary border border-border text-foreground hover:bg-secondary/80 disabled:opacity-40 cursor-pointer"
